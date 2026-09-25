@@ -15,7 +15,7 @@ Base Version : 26Q2-release
   - Reference : Table.4 Device Encryption Keys
   - File : KeyStorage.cpp
   
-  1. Dump the key passed by the ‘dir’ arg.
+  1. Dump the inner key extracted from CBOR (`EncryptedKeyBlobV1` / `Cose_Encrypt0`) passed by the ‘dir’ arg (such as `/data/misc/vold/user_keys/ce/0/current`).
   1. Dump appId
   1. Dump secdiscardable_hash
 
@@ -90,10 +90,15 @@ Hook, extract, create and encrypt, unlock operation to check the superkeys.
 1. deriveSubKey/V3 synthetic password
 2. createLskfBasedProtector/pwdToken
 3. unwrapSyntheticPasswordBlob/protectorSecret & SyntheticPassword
-4. Dumpsys support for SPM state dump
+4. Dumpsys support for SPM state dump (`adb shell dumpsys lock_settings`) and zeroization/clearing of all stored KMD.3 key buffers via `--clear` (`adb shell dumpsys lock_settings --clear`).
 
 #### File : [LockSettingsService.java] 
 1. setCeStorageProtection() 
     - FBE KEK, It used by encrypt the CE Storage 
 2. unlockCeStorage()
-3. dump() / mSpManager.dump()
+3. dump() / mSpManager.dump(pw, args) (supports `--clear` / `clear` option to zeroize buffers)
+
+### Patch for /build/soong/ui/build/ (stored under `_build/` to avoid `.gitignore`)
+ - File : `_build/soong/ui/build/cipd.go.patch` (apply to `build/soong/ui/build/cipd.go`)
+ - Optional build workaround for local workstation builds: prevents Soong from forcing `-application-default-credentials=always` or `credshelper` on CIPD proxy startup when local user OAuth credentials should be used.
+

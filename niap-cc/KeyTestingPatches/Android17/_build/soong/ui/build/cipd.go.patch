@@ -1,0 +1,71 @@
+diff --git a/ui/build/cipd.go b/ui/build/cipd.go
+index 4ad769ba9a..bee14ec693 100644
+--- a/ui/build/cipd.go
++++ b/ui/build/cipd.go
+@@ -23,7 +23,6 @@ import (
+ 	"os"
+ 	"path/filepath"
+ 	"runtime"
+-	"strconv"
+ 	"strings"
+ 	"sync"
+ 	"sync/atomic"
+@@ -78,53 +77,12 @@ func startCIPDProxyServer(ctx Context, config Config) *cipdProxy {
+ 		"-unix-socket", unixsock,
+ 	}
+ 
+-	// RBE instructions for non-corp machines set both RBE_credentials_helper and
+-	// RBE_use_application_default_credentials, so check explicitly for the latter.
+-	// Even if USE_RBE=false, CIPD can still use ADC.
+-	useAdc := false
+-	if useAdcStr, ok := config.environ.Get("RBE_use_application_default_credentials"); ok {
+-		parsedVal, err := strconv.ParseBool(useAdcStr)
+-		if err == nil && parsedVal {
+-			useAdc = true
+-		}
+-	}
+ 
+-	// If ADC is explicitly requested, bypass credshelper entirely for CIPD.
+-	// CIPD supports ADC natively, and routing it through credshelper breaks
+-	// for users in the mTLS rollout (b/477648382).
+-	if useAdc {
+-		cipdArgs = append(cipdArgs, "-application-default-credentials=always")
+-	} else {
+-		// Determine RBE authentication mechanism and propagate to CIPD flags.
+-		// Some build configurations like ABFS may disable RBE for compilation while
+-		// still relying on RBE auth config being present.
+-		authType, authValue := config.rbeAuth()
+-		switch authType {
+-		case "RBE_credential_file":
+-			cipdArgs = append(cipdArgs, "-service-account-json", authValue)
+-		case "RBE_credentials_helper", "RBE_use_google_prod_creds":
+-			helperPath := filepath.Join(config.rbeDir(), "credshelper")
+-
+-			var credHelperArgsParts []string
+-			// RBE_credentials_helper_args contains space-separated arguments for the helper
+-			// and need to be formatted as repeated 'args:"..."' for the -credential-helper spec.
+-			// e.g. "--f=foo --b=bar" -> 'args:"--f=foo" args:"--b=bar"'.
+-			if rbeArgsStr, ok := config.environ.Get("RBE_credentials_helper_args"); ok && rbeArgsStr != "" {
+-				argList := strings.Fields(rbeArgsStr)
+-				for _, arg := range argList {
+-					credHelperArgsParts = append(credHelperArgsParts, fmt.Sprintf("args:%q", arg))
+-				}
+-			} else {
+-				credHelperArgsParts = append(credHelperArgsParts, fmt.Sprintf("args:%q", "--auth_source=automaticAuth"))
+-				credHelperArgsParts = append(credHelperArgsParts, fmt.Sprintf("args:%q", "--gcert_refresh_timeout=20"))
+-			}
+-			helperSpec := fmt.Sprintf("protocol:RECLIENT exec:'%s' %s", helperPath, strings.Join(credHelperArgsParts, " "))
+-			cipdArgs = append(cipdArgs, "-credential-helper", helperSpec)
+-		case "RBE_use_application_default_credentials", "RBE_use_gce_credentials":
+-			fallthrough
+-		default:
+-			cipdArgs = append(cipdArgs, "-application-default-credentials=always")
+-		}
++
++	// Use user OAuth / local credentials natively for CIPD proxy.
++	// Do not force -application-default-credentials=always which breaks on non-GCE machines.
++	if authType, authValue := config.rbeAuth(); authType == "RBE_credential_file" {
++		cipdArgs = append(cipdArgs, "-service-account-json", authValue)
+ 	}
+ 
+ 	cipdCmd := fmt.Sprintf("cipd %s", strings.Join(cipdArgs, " "))

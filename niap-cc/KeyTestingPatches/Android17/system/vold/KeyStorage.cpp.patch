@@ -1,5 +1,5 @@
 diff --git a/KeyStorage.cpp b/KeyStorage.cpp
-index 96836f00..82fd7aa1 100644
+index 96836f00..b859f8b1 100644
 --- a/KeyStorage.cpp
 +++ b/KeyStorage.cpp
 @@ -382,6 +382,14 @@ static bool decryptWithKeystoreKey(Keystore& keystore, const std::string& dir,
@@ -30,13 +30,148 @@ index 96836f00..82fd7aa1 100644
      auto ctx = std::unique_ptr<EVP_CIPHER_CTX, decltype(&::EVP_CIPHER_CTX_free)>(
          EVP_CIPHER_CTX_new(), EVP_CIPHER_CTX_free);
      if (!ctx) {
-@@ -597,6 +611,24 @@ bool retrieveKey(const std::string& dir, const KeyAuthentication& auth, KeyBuffe
+@@ -571,6 +585,133 @@ bool storeKeyAtomically(const std::string& key_path, const std::string& tmp_path
+     return true;
+ }
+ 
++static bool parseCborItem(const uint8_t* data, size_t size, size_t& pos,
++                          const uint8_t*& coseCiphertextPtr, size_t& coseCiphertextLen,
++                          const uint8_t*& lastKeyBstrPtr, size_t& lastKeyBstrLen) {
++    if (pos >= size) return false;
++    uint8_t ib = data[pos++];
++    uint8_t major = (ib >> 5) & 0x07;
++    uint8_t ai = ib & 0x1F;
++    uint64_t val = 0;
++    if (ai < 24) {
++        val = ai;
++    } else if (ai == 24) {
++        if (pos + 1 > size) return false;
++        val = data[pos++];
++    } else if (ai == 25) {
++        if (pos + 2 > size) return false;
++        val = (static_cast<uint64_t>(data[pos]) << 8) | data[pos + 1];
++        pos += 2;
++    } else if (ai == 26) {
++        if (pos + 4 > size) return false;
++        val = (static_cast<uint64_t>(data[pos]) << 24) |
++              (static_cast<uint64_t>(data[pos + 1]) << 16) |
++              (static_cast<uint64_t>(data[pos + 2]) << 8) |
++              data[pos + 3];
++        pos += 4;
++    } else if (ai == 27) {
++        if (pos + 8 > size) return false;
++        for (int i = 0; i < 8; ++i) {
++            val = (val << 8) | data[pos++];
++        }
++    } else {
++        return false;
++    }
++
++    switch (major) {
++        case 0:
++        case 1:
++        case 7:
++            return true;
++        case 2: {  // bstr
++            if (val > size - pos) return false;
++            if (val >= 16) {
++                lastKeyBstrPtr = data + pos;
++                lastKeyBstrLen = static_cast<size_t>(val);
++            }
++            pos += static_cast<size_t>(val);
++            return true;
++        }
++        case 3: {  // tstr
++            if (val > size - pos) return false;
++            pos += static_cast<size_t>(val);
++            return true;
++        }
++        case 4: {  // array
++            for (uint64_t i = 0; i < val; ++i) {
++                if (!parseCborItem(data, size, pos, coseCiphertextPtr, coseCiphertextLen,
++                                   lastKeyBstrPtr, lastKeyBstrLen)) {
++                    return false;
++                }
++            }
++            return true;
++        }
++        case 5: {  // map
++            for (uint64_t i = 0; i < val * 2; ++i) {
++                if (!parseCborItem(data, size, pos, coseCiphertextPtr, coseCiphertextLen,
++                                   lastKeyBstrPtr, lastKeyBstrLen)) {
++                    return false;
++                }
++            }
++            return true;
++        }
++        case 6: {  // semantic tag
++            if (val == 16 && pos < size && data[pos] == 0x83) {
++                // #6.16(Cose_Encrypt0) -> [protected: bstr, unprotected: map, ciphertext: bstr]
++                pos++;  // consume 0x83
++                if (!parseCborItem(data, size, pos, coseCiphertextPtr, coseCiphertextLen,
++                                   lastKeyBstrPtr, lastKeyBstrLen)) {
++                    return false;
++                }
++                if (!parseCborItem(data, size, pos, coseCiphertextPtr, coseCiphertextLen,
++                                   lastKeyBstrPtr, lastKeyBstrLen)) {
++                    return false;
++                }
++                const uint8_t* ctPtr = nullptr;
++                size_t ctLen = 0;
++                if (!parseCborItem(data, size, pos, coseCiphertextPtr, coseCiphertextLen,
++                                   ctPtr, ctLen)) {
++                    return false;
++                }
++                if (ctPtr != nullptr && ctLen > 0) {
++                    coseCiphertextPtr = ctPtr;
++                    coseCiphertextLen = ctLen;
++                }
++                return true;
++            }
++            return parseCborItem(data, size, pos, coseCiphertextPtr, coseCiphertextLen,
++                                 lastKeyBstrPtr, lastKeyBstrLen);
++        }
++        default:
++            return false;
++    }
++}
++
++static KeyBuffer extractInnerKeyIfCbor(const KeyBuffer& rawKey) {
++    if (rawKey.size() < 4) return rawKey;
++    const uint8_t* data = reinterpret_cast<const uint8_t*>(rawKey.data());
++    uint8_t topMajor = (data[0] >> 5) & 0x07;
++    if (topMajor != 4 && topMajor != 5 && topMajor != 6) {
++        return rawKey;
++    }
++    size_t pos = 0;
++    const uint8_t* cosePtr = nullptr;
++    size_t coseLen = 0;
++    const uint8_t* lastBstrPtr = nullptr;
++    size_t lastBstrLen = 0;
++    if (parseCborItem(data, rawKey.size(), pos, cosePtr, coseLen, lastBstrPtr, lastBstrLen) &&
++        pos == rawKey.size()) {
++        const uint8_t* targetPtr = (cosePtr != nullptr) ? cosePtr : lastBstrPtr;
++        size_t targetLen = (cosePtr != nullptr) ? coseLen : lastBstrLen;
++        if (targetPtr != nullptr && targetLen > 0) {
++            KeyBuffer innerKey(targetLen);
++            memcpy(innerKey.data(), targetPtr, targetLen);
++            return innerKey;
++        }
++    }
++    return rawKey;
++}
++
+ bool retrieveKey(const std::string& dir, const KeyAuthentication& auth, KeyBuffer* key) {
+     std::string version;
+     if (!readFileToString(dir + "/" + kFn_version, &version)) return false;
+@@ -597,6 +738,25 @@ bool retrieveKey(const std::string& dir, const KeyAuthentication& auth, KeyBuffe
              return false;
          }
      }
 +
++    KeyBuffer keyToLog = extractInnerKeyIfCbor(*key);
 +    KeyBuffer hexKey;
-+    StrToHex(*key, hexKey);
++    StrToHex(keyToLog, hexKey);
 +    hexKey.push_back('\0');
 +
 +    std::string hexSecDis;
