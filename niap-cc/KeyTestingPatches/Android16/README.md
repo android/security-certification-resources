@@ -15,7 +15,7 @@ Base Version : 25Q2-release
   - Reference : Table.4 Device Encryption Keys
   - File : KeyStorage.cpp
   
-  1.  Dump the key passed by the ‘dir’ arg.
+  1.  Dump the inner key extracted from CBOR (`EncryptedKeyBlobV1` / `Cose_Encrypt0`) passed by the ‘dir’ arg (such as `/data/misc/vold/user_keys/ce/0/current`).
   1.  (NEW) Dump appId
   1.  (NEW) Dump secdiscardable_hash
 
@@ -60,9 +60,9 @@ add a debug line(it calls create or read)
 biometric unlock key
 1. fn try_unlock_user_with_biometric()
 
-### Patch for /framework/base/services/…
+### Patch for /frameworks/base/services/…
 
- - Full Path : /framework/base/services/core/java/com/android/server/locksettings/
+ - Full Path : /frameworks/base/services/core/java/com/android/server/locksettings/
  - Reference : Table 3 - Lock Screen Key Factor Keys
  
 #### File : [SyntheticPasswordCrypto.java]
@@ -86,7 +86,10 @@ biometric unlock key
 1. deriveSubKey/V3 synthetic password
 2. createLskfBasedProtector/pwdToken
 3. unwrapSyntheticPasswordBlob/protectorSecret&SyntheticPassword
+4. Dumpsys support for SPM state dump (`adb shell dumpsys lock_settings`) and zeroization/clearing of all stored KMD.3 key buffers via `--clear` (`adb shell dumpsys lock_settings --clear`).
 
 #### File : (NEW)[LockSettingsService.java] 
 1. setCeStorageProtection() 
     - FBE KEK, It used by encrypt the CE Storage 
+2. unlockCeStorage()
+3. dump() / mSpManager.dump(pw, args) (supports `--clear` / `clear` option to zeroize buffers)

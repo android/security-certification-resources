@@ -1,5 +1,5 @@
 diff --git a/services/core/java/com/android/server/locksettings/LockSettingsService.java b/services/core/java/com/android/server/locksettings/LockSettingsService.java
-index da01d510ab8e..6260550251f9 100644
+index da01d510ab8e..b861db779125 100644
 --- a/services/core/java/com/android/server/locksettings/LockSettingsService.java
 +++ b/services/core/java/com/android/server/locksettings/LockSettingsService.java
 @@ -241,6 +241,8 @@ import javax.crypto.spec.GCMParameterSpec;
@@ -40,7 +40,7 @@ index da01d510ab8e..6260550251f9 100644
 +
 +        if(mSpManager != null){
 +            final IndentingPrintWriter pw = new IndentingPrintWriter(printWriter, "  ");
-+            mSpManager.dump(pw);
++            mSpManager.dump(pw, args);
 +        }
 +
      }
