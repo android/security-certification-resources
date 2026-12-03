@@ -14,10 +14,37 @@
  * limitations under the License.
  */
 
+import java.io.File
+import java.time.Instant
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
 }
+
+val gitShortSha: String = run {
+    val gitMarker = File(rootDir, ".git")
+    if (!gitMarker.exists()) {
+        "unknown"
+    } else {
+        try {
+            val proc = ProcessBuilder("git", "rev-parse", "--short", "HEAD")
+                .directory(rootDir)
+                .redirectErrorStream(true)
+                .start()
+            val out = proc.inputStream.bufferedReader().readText().trim()
+            if (proc.waitFor() == 0 && out.isNotEmpty()) out else "unknown"
+        } catch (_: Exception) {
+            "unknown"
+        }
+    }
+}
+
+val buildTimestamp: String = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss 'UTC'")
+    .withZone(ZoneOffset.UTC)
+    .format(Instant.now())
 
 android {
     namespace = "com.example.niap.cert.ext.testapp"
@@ -27,13 +54,17 @@ android {
         applicationId = "com.example.niap.cert.ext.testapp"
         minSdk = 32
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1.0"
+
+        buildConfigField("String", "BUILD_TIME", "\"$buildTimestamp\"")
+        buildConfigField("String", "GIT_SHA", "\"$gitShortSha\"")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     buildFeatures {
+        buildConfig = true
         viewBinding = true
     }
 
@@ -60,6 +91,15 @@ android {
     kotlinOptions {
         jvmTarget = "1.8"
     }
+    lint {
+        error += setOf(
+            "PrivateApi",
+            "DiscouragedPrivateApi",
+            "SoonBlockedPrivateApi",
+            "BlockedPrivateApi"
+        )
+        abortOnError = true
+    }
 }
 
 dependencies {
@@ -70,26 +110,36 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
 }
 
+val testbedRoot = gradle.extra["testbedRoot"] as File
+val skipTestbedCopy = providers.gradleProperty("skipTestbedCopy")
+    .map { it.isEmpty() || it.equals("true", ignoreCase = true) }
+    .getOrElse(false)
+
 tasks.register<Copy>("copyApkToCore") {
     description = "Copies the generated APKs to the TestBed Core resources directory."
+    enabled = !skipTestbedCopy
+    onlyIf { !skipTestbedCopy }
+
     from(layout.buildDirectory.dir("outputs/apk"))
     include("**/*-debug.apk")
-    val coreResourcesDir = file("${rootProject.projectDir}/../testbed-core/composeApp/resources")
-    if (!coreResourcesDir.exists()) {
-        coreResourcesDir.mkdirs()
-    }
+    val coreResourcesDir = File(testbedRoot, "testbed-core/composeApp/resources")
     into(coreResourcesDir)
     eachFile {
         path = name
     }
     includeEmptyDirs = false
+    doFirst {
+        coreResourcesDir.mkdirs()
+    }
     doLast {
         println("✅ APKs copied to: ${coreResourcesDir.absolutePath}")
     }
 }
 
-tasks.configureEach {
-    if (name == "assemble" || name == "assembleDebug" || name.startsWith("assemble")) {
-        finalizedBy("copyApkToCore")
+if (!skipTestbedCopy) {
+    tasks.configureEach {
+        if (name == "assemble" || name == "assembleDebug" || name.startsWith("assemble")) {
+            finalizedBy("copyApkToCore")
+        }
     }
 }

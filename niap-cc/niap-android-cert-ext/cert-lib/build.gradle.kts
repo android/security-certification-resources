@@ -37,6 +37,15 @@ android {
     buildFeatures {
         aidl = true
     }
+    lint {
+        error += setOf(
+            "PrivateApi",
+            "DiscouragedPrivateApi",
+            "SoonBlockedPrivateApi",
+            "BlockedPrivateApi"
+        )
+        abortOnError = true
+    }
 }
 
 dependencies {

@@ -235,23 +235,20 @@ fun CertAppScreen(certManager: NiapCertManager) {
                         appendLog("Opening mTLS endpoint: $mtlsEndpoint")
                         try {
                             val caPem = loadCaPem()
-                            val sslCtx = certManager.getSslContext(alias, caPem.ifBlank { null })
-                            val tm: X509TrustManager = if (caPem.isNotBlank()) {
-                                val ks = KeyStore.getInstance(KeyStore.getDefaultType()).apply {
-                                    load(null, null)
-                                    setCertificateEntry("ca", CertificateFactory.getInstance("X.509")
-                                        .generateCertificate(caPem.byteInputStream()) as X509Certificate)
-                                }
-                                TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
-                                    .apply { init(ks) }.trustManagers[0] as X509TrustManager
+                            val helper = com.android.niap.cert.validator.NiapCertHelper.getInstance(context)
+                            val km = certManager.getKeyManager(alias)
+                            val (options, anchors) = if (caPem.isNotBlank()) {
+                                com.android.niap.cert.validator.NiapCertHelper.TrustAnchorOptions.USER_CA_ONLY to
+                                    mapOf("ca" to caPem.byteInputStream())
                             } else {
-                                TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
-                                    .apply { init(null as KeyStore?) }.trustManagers[0] as X509TrustManager
+                                com.android.niap.cert.validator.NiapCertHelper.TrustAnchorOptions.SYSTEM_CA_ONLY to null
                             }
-                            val client = OkHttpClient.Builder()
-                                .sslSocketFactory(sslCtx.socketFactory, tm)
-                                .hostnameVerifier { _, _ -> true }
-                                .build()
+                            val client = helper.configureOkHttp(
+                                builder = OkHttpClient.Builder(),
+                                trustAnchors = anchors,
+                                options = options,
+                                keyManager = km
+                            ).build()
                             val response = client.newCall(Request.Builder().url(mtlsEndpoint).get().build()).execute()
                             val code = response.code
                             val body = response.body?.string() ?: ""

@@ -104,11 +104,12 @@ class EstClient(private val context: Context) {
                 val (sslSocketFactory, trustManager) = createSslSocketFactory(trustedCaPem)
                 client.newBuilder()
                     .sslSocketFactory(sslSocketFactory, trustManager)
-                    .hostnameVerifier { _, _ -> true }
                     .build()
             } catch (e: Exception) {
-                Log.e("EstClient", "Failed to configure custom trust manager, falling back to system defaults", e)
-                client
+                val msg = "Failed to configure custom TLS trust anchor: ${e.message ?: e.javaClass.simpleName}"
+                lastError = msg
+                Log.e("EstClient", msg, e)
+                return ByteArray(0)
             }
         } else {
             client

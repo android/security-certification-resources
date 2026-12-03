@@ -1,5 +1,8 @@
 # Project exclude paths
 
+# Packaging output
+dist/
+
 # Gradle
 .gradle/
 .kotlin/
@@ -34,3 +37,6 @@ local.properties
 adb_key.*
 *.hprof
 bin/
+
+# TLS lab reproduction harness generated artifacts
+tools/tls-lab-repro/out/

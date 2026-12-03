@@ -131,8 +131,12 @@ class NiapCertValidator(
             // Check field size (P-384 has field size 384)
             val params = pubKey.params
             if (params == null || params.curve.field.fieldSize < 384) {
-                 throw CertificateException("EC key size must be 384 bits or greater")
+                throw CertificateException("EC key size must be 384 bits or greater")
             }
+        } else {
+            throw CertificateException(
+                "Unsupported public key type: ${pubKey.algorithm} (only RSA >= 3072 and EC >= 384 are permitted)"
+            )
         }
     }
 
@@ -159,7 +163,9 @@ class NiapCertValidator(
 
     private fun checkFieldEnforcement(chain: Array<out X509Certificate>) {
         val leafCert = chain[0]
-        android.util.Log.d("NiapCertValidator", "DEBUG checkFieldEnforcement: enforceEku=$enforceEku eku=${leafCert.extendedKeyUsage}")
+        runCatching {
+            android.util.Log.d("NiapCertValidator", "DEBUG checkFieldEnforcement: enforceEku=$enforceEku eku=${leafCert.extendedKeyUsage}")
+        }
         
         // 1. Extended Key Usage (EKU) Check
         // Required by FIA_X509_EXT.1.1 or related evaluation activities in MDFPP.
@@ -199,8 +205,8 @@ class NiapCertValidator(
     }
 
     private fun checkRevocation(cert: X509Certificate) {
-        // Enforce OCSP Stapling or fallback to Out-of-Band CRL
-        // TODO: Implement revocation check
+        // Offline stapled OCSP revocation verification is enforced in NiapX509TrustManager
+        // where the TLS handshake SSLSession (and its stapled status_request responses) is available.
     }
 
     fun checkCertPath(chain: Array<out X509Certificate>) {

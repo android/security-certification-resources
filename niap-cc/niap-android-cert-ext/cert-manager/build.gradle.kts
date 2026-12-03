@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+import java.io.File
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -42,6 +44,15 @@ android {
     buildFeatures {
         compose = true
     }
+    lint {
+        error += setOf(
+            "PrivateApi",
+            "DiscouragedPrivateApi",
+            "SoonBlockedPrivateApi",
+            "BlockedPrivateApi"
+        )
+        abortOnError = true
+    }
 }
 
 dependencies {
@@ -68,30 +79,39 @@ dependencies {
 }
 
 // --- Auto-Copy APK to TestBed Core Resources ---
+val testbedRoot = gradle.extra["testbedRoot"] as File
+val skipTestbedCopy = providers.gradleProperty("skipTestbedCopy")
+    .map { it.isEmpty() || it.equals("true", ignoreCase = true) }
+    .getOrElse(false)
+
 tasks.register<Copy>("copyApkToCore") {
     description = "Copies the generated APK to the TestBed Core resources directory."
+    enabled = !skipTestbedCopy
+    onlyIf { !skipTestbedCopy }
 
     // Source: The output of the assembleDebug task
     from(layout.buildDirectory.dir("outputs/apk/debug"))
     include("*-debug.apk")
 
-    // Destination: ../testbed-core/composeApp/resources/
-    val coreResourcesDir = file("${rootProject.projectDir}/../testbed-core/composeApp/resources")
-    if (!coreResourcesDir.exists()) {
-        coreResourcesDir.mkdirs()
-    }
+    // Destination: <testbedRoot>/testbed-core/composeApp/resources/
+    val coreResourcesDir = File(testbedRoot, "testbed-core/composeApp/resources")
     into(coreResourcesDir)
 
     rename { "cert-manager-debug.apk" }
 
+    doFirst {
+        coreResourcesDir.mkdirs()
+    }
     doLast {
         println("✅ APK copied to: ${coreResourcesDir.absolutePath}")
     }
 }
 
-tasks.configureEach {
-    if (name == "assemble" || name == "assembleDebug") {
-        finalizedBy("copyApkToCore")
+if (!skipTestbedCopy) {
+    tasks.configureEach {
+        if (name == "assemble" || name == "assembleDebug") {
+            finalizedBy("copyApkToCore")
+        }
     }
 }
 

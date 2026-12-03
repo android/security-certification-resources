@@ -36,17 +36,41 @@ class MainActivity : AppCompatActivity() {
         val url = intent.getStringExtra("openurl") ?: "https://www.google.com"
         val type = intent.getStringExtra("type") ?: "http"
         val caB64 = intent.getStringExtra("ca_b64")
-        val buildTime = "2026-05-15 16:19"
-        Log.d("TestApp", "Build Time: $buildTime")
-        Log.d("TestApp", "URL to test: $url with type: $type")
-        
-        textView.text = "Build Time: $buildTime\nTesting $url using $type..."
+        val clientP12B64 = intent.getStringExtra("client_p12_b64")
+        val clientP12Pass = intent.getStringExtra("client_p12_pass") ?: "changeit"
+        val repeat = (intent.getStringExtra("repeat")?.toIntOrNull()
+            ?: intent.getIntExtra("repeat", 1)).coerceAtLeast(1)
+        val forceTls12Wire = intent.getBooleanExtra("force_tls12_wire", false) ||
+            intent.getStringExtra("force_tls12_wire")?.let {
+                it.equals("true", ignoreCase = true) || it == "1"
+            } == true
+        val buildId = "v${BuildConfig.VERSION_NAME} (${BuildConfig.GIT_SHA}, ${BuildConfig.BUILD_TIME})"
+        Log.i("TestApp", "Build: $buildId")
+        Log.d("TestApp", "Build Time: ${BuildConfig.BUILD_TIME}")
+        if (forceTls12Wire) {
+            Log.w("TestApp", "TEST MODE: forcing TLS 1.2 wire-capture OCSP path")
+        }
+        Log.d(
+            "TestApp",
+            "URL to test: $url with type: $type repeat=$repeat " +
+                "forceTls12Wire=$forceTls12Wire " +
+                "hasCa=${!caB64.isNullOrEmpty()} hasClientCert=${!clientP12B64.isNullOrEmpty()}"
+        )
+
+        val modeBanner = if (forceTls12Wire) "\nTEST MODE: forcing TLS 1.2 wire-capture OCSP path" else ""
+        textView.text = "Build: $buildId$modeBanner\nTesting $url using $type (repeat=$repeat)..."
 
         val dataBuilder = Data.Builder()
             .putString("url", url)
             .putString("type", type)
+            .putInt("repeat", repeat)
+            .putBoolean("force_tls12_wire", forceTls12Wire)
         if (!caB64.isNullOrEmpty()) {
             dataBuilder.putString("ca_b64", caB64)
+        }
+        if (!clientP12B64.isNullOrEmpty()) {
+            dataBuilder.putString("client_p12_b64", clientP12B64)
+            dataBuilder.putString("client_p12_pass", clientP12Pass)
         }
         val data = dataBuilder.build()
 
@@ -66,9 +90,9 @@ class MainActivity : AppCompatActivity() {
                         val status = workInfo.state.name
                         val error = workInfo.outputData.getString("error")
                         if (error != null) {
-                            textView.text = "Result: $status\nError: $error"
+                            textView.text = "Build: $buildId$modeBanner\nResult: $status\nError: $error"
                         } else {
-                            textView.text = "Result: $status"
+                            textView.text = "Build: $buildId$modeBanner\nResult: $status"
                         }
                     }
                 }

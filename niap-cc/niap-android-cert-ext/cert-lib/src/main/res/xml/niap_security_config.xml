@@ -27,7 +27,9 @@
         <tld>*.EDU</tld>
     </prohibited-tld-wildcards>
     
-    <!-- List of allowed cipher suites. If empty, platform defaults are used. -->
+    <!-- List of allowed cipher suites (may only narrow the built-in allowlist: the AEAD subset of
+         NIST SP 800-52 Rev. 2 recommended suites supported by the platform TLS stack, e.g. AES-256-only).
+         If empty, the full built-in allowlist is used. -->
     <allowed-cipher-suites>
         <cipher>TLS_AES_128_GCM_SHA256</cipher>
         <cipher>TLS_AES_256_GCM_SHA384</cipher>

@@ -26,20 +26,56 @@ import java.net.InetAddress
 import java.net.Socket
 import java.net.SocketAddress
 import java.nio.channels.SocketChannel
+import java.util.Collections
+import java.util.WeakHashMap
 import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 
 /**
- * [SSLSocketFactory] wrapper that applies cipher suite constraints and verifies mandatory
- * TLS handshake extensions such as Extended Master Secret (EMS, RFC 7627 / FCS_TLSC_EXT.1)
- * on the underlying socket stream while keeping platform Conscrypt [SSLSocket] instances intact.
+ * Holds TLS 1.2 wire-captured OCSP staple state for a single [SSLSocket] handshake.
+ */
+internal class WireOcspCapture {
+    @Volatile var ocspResponse: ByteArray? = null
+    @Volatile var negotiatedTls13: Boolean = false
+}
+
+/**
+ * Synchronized weak-key registry correlating each [SSLSocket] created by
+ * [VerifiableSSLSocketFactory] with its underlying [WireOcspCapture].
+ */
+internal object WireOcspRegistry {
+    private val captures = Collections.synchronizedMap(WeakHashMap<SSLSocket, WireOcspCapture>())
+
+    fun register(socket: SSLSocket, capture: WireOcspCapture) {
+        captures[socket] = capture
+    }
+
+    fun lookup(socket: SSLSocket?): WireOcspCapture? =
+        if (socket == null) null else captures[socket]
+}
+
+/**
+ * [SSLSocketFactory] wrapper that enforces protocol versions, cipher suite allowlists
+ * (for both TLS 1.2 and TLS 1.3), mandatory TLS handshake extensions such as
+ * Extended Master Secret (EMS, RFC 7627 / FCS_TLSC_EXT.1), and TLS 1.2 wire-level
+ * `CertificateStatus` (OCSP staple) capture on the underlying socket stream while
+ * keeping platform Conscrypt [SSLSocket] instances intact.
  */
 class VerifiableSSLSocketFactory(
     private val delegate: SSLSocketFactory,
-    private val allowedCipherSuites: Array<String>? = null,
-    private val requireExtendedMasterSecret: Boolean = true
+    private val allowedCipherSuites: Array<String>? = NiapTlsPolicy.DEFAULT_SUITE_NAMES,
+    private val requireExtendedMasterSecret: Boolean = true,
+    private val enabledProtocols: Array<String> = NiapTlsPolicy.allowedProtocols(enforceTls12 = false)
 ) : SSLSocketFactory() {
+
+    private val allowTls13: Boolean = enabledProtocols.any { it == "TLSv1.3" }
+
+    private val allowedCipherCodePoints: Set<Int>? =
+        allowedCipherSuites?.let { NiapTlsPolicy.codePointsForNames(it, allowTls13) }
+
+    private val needsInterposition: Boolean =
+        requireExtendedMasterSecret || allowedCipherCodePoints != null || !NiapTlsPolicy.isPublicStapleApiAvailable
 
     override fun getDefaultCipherSuites(): Array<String> =
         allowedCipherSuites ?: delegate.defaultCipherSuites
@@ -49,12 +85,17 @@ class VerifiableSSLSocketFactory(
 
     override fun createSocket(s: Socket?, host: String?, port: Int, autoClose: Boolean): Socket {
         requireNotNull(s) { "Underlying socket must not be null" }
-        val raw = if (requireExtendedMasterSecret && s !is VerifiableRawSocket) {
-            VerifiableRawSocket(s)
+        val raw = if (needsInterposition && s !is VerifiableRawSocket) {
+            VerifiableRawSocket(s, requireExtendedMasterSecret, allowedCipherCodePoints)
         } else {
             s
         }
-        return (delegate.createSocket(raw, host, port, autoClose) as SSLSocket).also(::applyCiphers)
+        val sslSocket = (delegate.createSocket(raw, host, port, autoClose) as SSLSocket)
+            .also(::applySocketPolicy)
+        if (raw is VerifiableRawSocket) {
+            WireOcspRegistry.register(sslSocket, raw.ocspCapture)
+        }
+        return sslSocket
     }
 
     override fun createSocket(host: String?, port: Int): Socket =
@@ -81,8 +122,8 @@ class VerifiableSSLSocketFactory(
         port: Int,
         fallback: () -> Socket
     ): Socket {
-        if (!requireExtendedMasterSecret) {
-            return (fallback() as SSLSocket).also(::applyCiphers)
+        if (!needsInterposition) {
+            return (fallback() as SSLSocket).also(::applySocketPolicy)
         }
         val raw = rawFactory()
         return try {
@@ -93,9 +134,18 @@ class VerifiableSSLSocketFactory(
         }
     }
 
-    private fun applyCiphers(sslSocket: SSLSocket) {
+    private fun applySocketPolicy(sslSocket: SSLSocket) {
+        val supportedProtos = sslSocket.supportedProtocols.toSet()
+        val targetProtos = enabledProtocols.filter { it in supportedProtos }.toTypedArray()
+        if (targetProtos.isNotEmpty()) {
+            sslSocket.enabledProtocols = targetProtos
+        }
         if (allowedCipherSuites != null) {
-            sslSocket.enabledCipherSuites = allowedCipherSuites
+            val supportedCiphers = sslSocket.supportedCipherSuites.toSet()
+            val targetCiphers = allowedCipherSuites.filter { it in supportedCiphers }.toTypedArray()
+            if (targetCiphers.isNotEmpty()) {
+                sslSocket.enabledCipherSuites = targetCiphers
+            }
         }
     }
 }
@@ -117,12 +167,17 @@ internal object ServerHelloValidator {
 
     sealed interface Result {
         data object NeedMoreBytes : Result
-        data object HelloRetryRequest : Result
-        data object PassThrough : Result
+        data class HelloRetryRequest(val consumedBytes: Int) : Result
+        data class PassThrough(val isTls13: Boolean = false) : Result
         data class Reject(val reason: String) : Result
     }
 
-    fun inspect(wire: ByteArray, allowCcs: Boolean = false): Result {
+    fun inspect(
+        wire: ByteArray,
+        allowCcs: Boolean = false,
+        requireEms: Boolean = true,
+        allowedCipherSuites: Set<Int>? = null
+    ): Result {
         if (wire.size > MAX_PRE_HELLO_BYTES) {
             return Result.Reject("Pre-ServerHello data exceeded $MAX_PRE_HELLO_BYTES bytes")
         }
@@ -136,11 +191,14 @@ internal object ServerHelloValidator {
             when (type) {
                 0x16 -> { // Handshake
                     if (avail > 0) hsBuf.write(wire, off + 5, avail)
-                    if (hasCompleteFirstMessage(hsBuf) || avail < len) break
+                    if (hasCompleteFirstMessage(hsBuf) || avail < len) {
+                        if (avail == len) off += 5 + len
+                        break
+                    }
                 }
                 0x15 -> { // Alert
                     if (avail < 2) return Result.NeedMoreBytes
-                    if ((wire[off + 5].toInt() and 0xFF) == 2) return Result.PassThrough
+                    if ((wire[off + 5].toInt() and 0xFF) == 2) return Result.PassThrough(isTls13 = false)
                     if (avail < len) return Result.NeedMoreBytes
                 }
                 0x14 -> { // ChangeCipherSpec (allowed after TLS 1.3 HRR)
@@ -160,16 +218,29 @@ internal object ServerHelloValidator {
         if (hsLen > MAX_PRE_HELLO_BYTES) return Result.Reject("Excessive ServerHello length: $hsLen")
         if (hs.size < 4 + hsLen) return Result.NeedMoreBytes
 
-        return checkServerHello(hs.copyOfRange(4, 4 + hsLen))
+        return checkServerHello(
+            body = hs.copyOfRange(4, 4 + hsLen),
+            consumedBytes = off,
+            requireEms = requireEms,
+            allowedCipherSuites = allowedCipherSuites
+        )
     }
 
-    private fun checkServerHello(body: ByteArray): Result {
+    private fun checkServerHello(
+        body: ByteArray,
+        consumedBytes: Int,
+        requireEms: Boolean,
+        allowedCipherSuites: Set<Int>?
+    ): Result {
         if (body.size < 38) return Result.Reject("Malformed ServerHello: length=${body.size}")
         val legacyVer = u16(body, 0)
         val isHrr = body.copyOfRange(2, 34).contentEquals(HRR_RANDOM)
         val sidLen = body[34].toInt() and 0xFF
-        var pos = 35 + sidLen + 3
+        val cipherOff = 35 + sidLen
+        var pos = cipherOff + 3
         if (sidLen > 32 || pos > body.size) return Result.Reject("Malformed ServerHello session_id")
+
+        val cipherSuite = u16(body, cipherOff)
 
         var hasEms = false
         var supportedVer: Int? = null
@@ -201,12 +272,19 @@ internal object ServerHelloValidator {
             }
         }
 
+        if (allowedCipherSuites != null && cipherSuite !in allowedCipherSuites) {
+            return Result.Reject(
+                "Server selected cipher suite ${NiapTlsPolicy.describeCipherSuite(cipherSuite)}, " +
+                    "which is not in the NIAP allowlist"
+            )
+        }
+
         val negotiatedVer = supportedVer ?: legacyVer
         if (negotiatedVer >= TLS_1_3) {
-            return if (isHrr) Result.HelloRetryRequest else Result.PassThrough
+            return if (isHrr) Result.HelloRetryRequest(consumedBytes) else Result.PassThrough(isTls13 = true)
         }
-        return if (hasEms) {
-            Result.PassThrough
+        return if (!requireEms || hasEms) {
+            Result.PassThrough(isTls13 = false)
         } else {
             Result.Reject(
                 "TLS ServerHello (0x${negotiatedVer.toString(16)}) omitted mandatory extended_master_secret (EMS) extension"
@@ -225,11 +303,164 @@ internal object ServerHelloValidator {
         ((b[off].toInt() and 0xFF) shl 8) or (b[off + 1].toInt() and 0xFF)
 }
 
-internal class VerifiableRawSocket(private val delegate: Socket) : Socket() {
+internal class Tls12HandshakeTap(
+    private val capture: WireOcspCapture
+) {
+    companion object {
+        private const val MAX_RECORD_LEN = 18432
+        internal const val MAX_CERT_STATUS_BYTES = 65536
+        private const val RECORD_HANDSHAKE = 0x16
+        private const val HS_CERTIFICATE_STATUS = 0x16 // 22
+        private const val HS_SERVER_HELLO_DONE = 0x0E  // 14
+        private const val STATUS_TYPE_OCSP = 0x01
+    }
+
+    private val recHeader = ByteArray(5)
+    private var recHeaderPos = 0
+    private var recBytesRemaining = 0
+
+    private val hsHeader = ByteArray(4)
+    private var hsHeaderPos = 0
+    private var hsType = 0
+    private var hsBytesRemaining = 0
+    private var certStatusBuf: ByteArrayOutputStream? = null
+
+    var done: Boolean = false
+        private set
+
+    fun isIncompleteCertificateStatus(): Boolean = certStatusBuf != null
+
+    /**
+     * Inspects incoming TLS wire bytes without modifying them.
+     * Stops automatically at `ServerHelloDone` or any non-handshake record (such as `ChangeCipherSpec`).
+     *
+     * @return null on success, or an error message if a `CertificateStatus` message or record is malformed.
+     */
+    fun feed(data: ByteArray, off: Int, len: Int): String? {
+        var i = off
+        val end = off + len
+        while (i < end && !done) {
+            if (recBytesRemaining == 0) {
+                val take = minOf(5 - recHeaderPos, end - i)
+                System.arraycopy(data, i, recHeader, recHeaderPos, take)
+                recHeaderPos += take
+                i += take
+                if (recHeaderPos == 5) {
+                    recHeaderPos = 0
+                    val recType = recHeader[0].toInt() and 0xFF
+                    val recLen = ((recHeader[3].toInt() and 0xFF) shl 8) or (recHeader[4].toInt() and 0xFF)
+                    if (recType != RECORD_HANDSHAKE) {
+                        if (certStatusBuf != null) {
+                            return "Truncated TLS CertificateStatus message before non-handshake record 0x${recType.toString(16)}"
+                        }
+                        done = true
+                        return null
+                    }
+                    if (recLen !in 1..MAX_RECORD_LEN) {
+                        return "Invalid TLS handshake record length: $recLen"
+                    }
+                    recBytesRemaining = recLen
+                }
+            } else {
+                val chunkLen = minOf(recBytesRemaining, end - i)
+                val err = feedHandshakeBytes(data, i, chunkLen)
+                if (err != null) return err
+                i += chunkLen
+                recBytesRemaining -= chunkLen
+            }
+        }
+        return null
+    }
+
+    private fun feedHandshakeBytes(data: ByteArray, off: Int, len: Int): String? {
+        var i = off
+        val end = off + len
+        while (i < end && !done) {
+            if (hsBytesRemaining == 0 && hsHeaderPos < 4) {
+                val take = minOf(4 - hsHeaderPos, end - i)
+                System.arraycopy(data, i, hsHeader, hsHeaderPos, take)
+                hsHeaderPos += take
+                i += take
+                if (hsHeaderPos == 4) {
+                    hsType = hsHeader[0].toInt() and 0xFF
+                    val hsLen = ((hsHeader[1].toInt() and 0xFF) shl 16) or
+                        ((hsHeader[2].toInt() and 0xFF) shl 8) or
+                        (hsHeader[3].toInt() and 0xFF)
+                    hsHeaderPos = 0
+                    hsBytesRemaining = hsLen
+
+                    if (hsType == HS_CERTIFICATE_STATUS) {
+                        if (hsLen == 0) {
+                            return "Malformed TLS CertificateStatus message: empty body"
+                        }
+                        if (hsLen > MAX_CERT_STATUS_BYTES) {
+                            return "TLS CertificateStatus message exceeded maximum size ($hsLen > $MAX_CERT_STATUS_BYTES bytes)"
+                        }
+                        certStatusBuf = ByteArrayOutputStream(minOf(hsLen, 4096))
+                    } else if (hsType == HS_SERVER_HELLO_DONE && hsLen == 0) {
+                        done = true
+                        return null
+                    }
+                }
+            } else {
+                val take = minOf(hsBytesRemaining, end - i)
+                certStatusBuf?.write(data, i, take)
+                i += take
+                hsBytesRemaining -= take
+                if (hsBytesRemaining == 0) {
+                    val buf = certStatusBuf
+                    if (buf != null) {
+                        certStatusBuf = null
+                        val err = parseCertificateStatusBody(buf.toByteArray())
+                        if (err != null) return err
+                    } else if (hsType == HS_SERVER_HELLO_DONE) {
+                        done = true
+                        return null
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    private fun parseCertificateStatusBody(body: ByteArray): String? {
+        if (body.size < 4) {
+            return "Malformed TLS CertificateStatus message: body too short (${body.size} bytes)"
+        }
+        val statusType = body[0].toInt() and 0xFF
+        if (statusType != STATUS_TYPE_OCSP) {
+            return "Unsupported TLS CertificateStatus status_type: $statusType (only status_type=1 ocsp is supported)"
+        }
+        val respLen = ((body[1].toInt() and 0xFF) shl 16) or
+            ((body[2].toInt() and 0xFF) shl 8) or
+            (body[3].toInt() and 0xFF)
+        if (respLen == 0) {
+            return "Malformed TLS CertificateStatus message: empty OCSPResponse"
+        }
+        if (4 + respLen != body.size) {
+            return "Malformed TLS CertificateStatus message: OCSPResponse length $respLen does not match body size ${body.size - 4}"
+        }
+        capture.ocspResponse = body.copyOfRange(4, 4 + respLen)
+        return null
+    }
+}
+
+internal class VerifiableRawSocket(
+    private val delegate: Socket,
+    private val requireExtendedMasterSecret: Boolean = true,
+    private val allowedCipherCodePoints: Set<Int>? = null
+) : Socket() {
     @Volatile private var rejected = false
+    internal val ocspCapture = WireOcspCapture()
 
     private val verifiedIn: InputStream by lazy {
-        EmsVerifyingInputStream(delegate.getInputStream(), ::sendFatalAlertAndAbort)
+        EmsVerifyingInputStream(
+            delegateIn = delegate.getInputStream(),
+            requireEms = requireExtendedMasterSecret,
+            allowedCipherSuites = allowedCipherCodePoints,
+            ocspCapture = ocspCapture,
+            onReject = ::sendFatalAlertAndAbort
+        )
     }
     private val guardedOut: OutputStream by lazy {
         object : FilterOutputStream(delegate.getOutputStream()) {
@@ -296,6 +527,9 @@ internal class VerifiableRawSocket(private val delegate: Socket) : Socket() {
 
 internal class EmsVerifyingInputStream(
     delegateIn: InputStream,
+    private val requireEms: Boolean = true,
+    private val allowedCipherSuites: Set<Int>? = null,
+    private val ocspCapture: WireOcspCapture? = null,
     private val onReject: () -> Unit
 ) : FilterInputStream(delegateIn) {
     private val pending = ByteArrayOutputStream()
@@ -303,6 +537,7 @@ internal class EmsVerifyingInputStream(
     private var replayPos = 0
     private var verified = false
     private var seenHrr = false
+    private var tls12Tap: Tls12HandshakeTap? = null
     private var failure: String? = null
 
     override fun read(): Int {
@@ -322,23 +557,59 @@ internal class EmsVerifyingInputStream(
             if (replayPos >= buf.size) { replay = null; replayPos = 0 }
             return n
         }
-        if (verified) return `in`.read(b, off, len)
+        if (verified) {
+            val n = `in`.read(b, off, len)
+            val tap = tls12Tap
+            if (tap != null) {
+                if (n == -1) {
+                    if (tap.isIncompleteCertificateStatus()) {
+                        failHandshake("TLS connection closed before CertificateStatus completed")
+                    }
+                    tls12Tap = null
+                    return -1
+                }
+                val err = tap.feed(b, off, n)
+                if (err != null) failHandshake(err)
+                if (tap.done) tls12Tap = null
+            }
+            return n
+        }
 
         val chunk = ByteArray(4096)
         while (true) {
             if (pending.size() > 0) {
                 val wire = pending.toByteArray()
-                when (val res = ServerHelloValidator.inspect(wire, allowCcs = seenHrr)) {
-                    ServerHelloValidator.Result.PassThrough -> {
+                val res = ServerHelloValidator.inspect(
+                    wire = wire,
+                    allowCcs = seenHrr,
+                    requireEms = requireEms,
+                    allowedCipherSuites = allowedCipherSuites
+                )
+                when (res) {
+                    is ServerHelloValidator.Result.PassThrough -> {
                         verified = true
                         pending.reset()
+                        if (res.isTls13) {
+                            ocspCapture?.negotiatedTls13 = true
+                        } else if (ocspCapture != null) {
+                            val tap = Tls12HandshakeTap(ocspCapture)
+                            val err = tap.feed(wire, 0, wire.size)
+                            if (err != null) failHandshake(err)
+                            if (!tap.done) {
+                                tls12Tap = tap
+                            }
+                        }
                         replay = wire
                         return read(b, off, len)
                     }
-                    ServerHelloValidator.Result.HelloRetryRequest -> {
+                    is ServerHelloValidator.Result.HelloRetryRequest -> {
                         seenHrr = true
                         pending.reset()
-                        replay = wire
+                        val consumed = minOf(res.consumedBytes, wire.size)
+                        replay = wire.copyOfRange(0, consumed)
+                        if (consumed < wire.size) {
+                            pending.write(wire, consumed, wire.size - consumed)
+                        }
                         return read(b, off, len)
                     }
                     is ServerHelloValidator.Result.Reject -> failHandshake(res.reason)
