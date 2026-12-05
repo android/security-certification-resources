@@ -1,0 +1,42 @@
+# Project exclude paths
+
+# Packaging output
+dist/
+
+# Gradle
+.gradle/
+.kotlin/
+.claude/
+build/
+
+# IntelliJ IDEA
+.idea/
+*.iml
+
+# Android Studio
+.idea/
+local.properties
+
+# macOS
+.DS_Store
+
+# Log files
+*.log
+
+# Java class files
+*.class
+
+# Generated files
+**/build/
+
+# Keystore files
+*.jks
+
+# Environment variables
+.env
+adb_key.*
+*.hprof
+bin/
+
+# TLS lab reproduction harness generated artifacts
+tools/tls-lab-repro/out/

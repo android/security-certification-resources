@@ -1,0 +1,14 @@
+case	s_server_args	expected	notes
+baseline-good-staple	-status_file {{PKI}}/good.der	200	Baseline TLS 1.2 handshake with valid SHA-384 OCSP staple (API <= 36 TLS-1.2-only mode)
+tls13-chacha-only	-tls1_3 -ciphersuites TLS_CHACHA20_POLY1305_SHA256 -status_file {{PKI}}/good.der	FAIL	TLS 1.3-only server rejected (protocol_version); API <= 36 offers TLS 1.2 only
+tls13-aes128-only	-tls1_3 -ciphersuites TLS_AES_128_GCM_SHA256 -status_file {{PKI}}/good.der	FAIL	TLS 1.3-only server rejected (protocol_version); API <= 36 offers TLS 1.2 only
+tls12-chacha-only	-no_tls1_3 -cipher ECDHE-ECDSA-CHACHA20-POLY1305 -status_file {{PKI}}/good.der	FAIL	Unapproved TLS 1.2 ChaCha20 suite rejected during handshake
+tls12-approved	-no_tls1_3 -cipher ECDHE-ECDSA-AES256-GCM-SHA384 -status_file {{PKI}}/good.der	200	Approved TLS 1.2 ECDHE-ECDSA-AES256-GCM-SHA384 suite with valid OCSP staple
+staple-revoked	-status_file {{PKI}}/revoked.der	FAIL	Stapled OCSP response reports certificate status revoked
+staple-badsigner	-status_file {{PKI}}/badsigner.der	FAIL	Stapled OCSP response signed by unauthorized key
+staple-corrupt	-status_file {{PKI}}/corrupt.der	FAIL	Stapled OCSP response has flipped signature byte (no embedded certs)
+staple-sha256	-status_file {{PKI}}/good-sha256.der	FAIL	Stapled OCSP response signed with SHA-256 instead of approved SHA-384
+no-staple	-	FAIL	Server omits OCSP staple; client must reject missing revocation status
+mtls-required-no-cert	-Verify 1 -CAfile {{PKI}}/client-ca.crt -status_file {{PKI}}/good.der	FAIL	Server requires client certificate (-Verify 1); none provided by client
+mtls-required-with-cert	-Verify 1 -CAfile {{PKI}}/client-ca.crt -status_file {{PKI}}/good.der	200	Server requires client certificate (-Verify 1); client presents valid P-384 client cert (TLS 1.2)
+resumption-repeat	-status_file {{PKI}}/good.der	RESUMED	In-app repeat=2 against single s_server; second connection must resume TLS 1.2 session
